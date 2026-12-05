@@ -59,6 +59,16 @@ public class DeviceObjectNoiseControlTests
     }
 
     [Test]
+    public void GetSupportedNoiseControlModes_ListsOnlyModesTheSpecSupports()
+    {
+        DeviceObject.GetSupportedNoiseControlModes(new Buds2ProDeviceSpec()).Should()
+            .BeEquivalentTo("Off", "AmbientSound", "NoiseReduction");
+        DeviceObject.GetSupportedNoiseControlModes(new BudsPlusDeviceSpec()).Should()
+            .BeEquivalentTo("Off", "AmbientSound");
+        DeviceObject.GetSupportedNoiseControlModes(new StubDeviceSpec()).Should().BeEmpty();
+    }
+
+    [Test]
     public void GetEffectiveAmbientSoundVolumeMax_IncludesExtraLoudWhenEnabled()
     {
         DeviceObject.GetEffectiveAmbientSoundVolumeMax(new BudsPlusDeviceSpec(), false).Should().Be(2);

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,6 +53,7 @@ public class DeviceProperties : BaseProperties
     [Property(Access = PropertyAccess.Read)] internal string _NoiseControlMode = string.Empty;
     [Property(Access = PropertyAccess.Read)] internal int _AmbientSoundVolume = -1;
     [Property(Access = PropertyAccess.Read)] internal int _AmbientSoundVolumeMax = -1;
+    [Property(Access = PropertyAccess.Read)] internal string[] _SupportedNoiseControlModes = [];
 }
     
 public sealed class DeviceObject : BaseObjectWithProperties<DeviceProperties>, IDeviceObject, IDisposable
@@ -200,6 +202,7 @@ public sealed class DeviceObject : BaseObjectWithProperties<DeviceProperties>, I
         Set(nameof(DeviceProperties._Name), BluetoothImpl.Instance.DeviceName);
         Set(nameof(DeviceProperties._Address), BluetoothImpl.Instance.Device.Current?.MacAddress ?? "null");
         Set(nameof(DeviceProperties._Model), BluetoothImpl.Instance.CurrentModel.ToString());
+        Set(nameof(DeviceProperties._SupportedNoiseControlModes), GetSupportedNoiseControlModes(spec));
         UpdateAmbientSoundVolumeMax();
 
         if (DeviceMessageCache.Instance.BasicStatusUpdate != null)
@@ -428,6 +431,14 @@ public sealed class DeviceObject : BaseObjectWithProperties<DeviceProperties>, I
             NoiseControlModes.NoiseReduction => spec.Supports(Features.Anc),
             _ => false
         };
+    }
+
+    internal static string[] GetSupportedNoiseControlModes(IDeviceSpec spec)
+    {
+        return Enum.GetValues<NoiseControlModes>()
+            .Where(mode => IsNoiseControlModeSupported(mode, spec))
+            .Select(mode => mode.ToString())
+            .ToArray();
     }
 
     internal static int GetEffectiveAmbientSoundVolumeMax(IDeviceSpec spec, bool extraHighAmbientEnabled)
