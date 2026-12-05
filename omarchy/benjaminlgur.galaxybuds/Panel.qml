@@ -67,17 +67,34 @@ Panel {
   // the bus, "connecting" while it has no device object, "ready" with data.
   property string appState: "unknown"
   property var device: null
-  property string actionError: ""
   property var pendingWrites: ({})
+  // The last failed write: which control ("noise"/"ambient") and why.
+  property string errorKind: ""
+  property string errorDetail: ""
 
   readonly property bool ready: appState === "ready" && device !== null
+  // Just after Start, while the app boots and isn't on the bus yet.
+  readonly property bool starting: startingGrace.running
   readonly property int lowestBud: Model.lowestBud(device)
-  readonly property string displayName: ready && device.name !== ""
-    ? device.name
-    : (budsDevice ? Model.cleanText(budsDevice.name) : "")
+  readonly property bool lowBatteryNow: ready && lowestBud >= 0 && lowestBud <= lowBattery
+  readonly property string displayName: {
+    var name = ready ? device.name : ""
+    if (name === "" && budsDevice) name = Model.cleanText(budsDevice.name)
+    return name !== "" ? name : strings.t("fallbackName")
+  }
   readonly property var supportedModes: ready ? device.supportedModes : []
   readonly property bool canControlNoise: ready && Model.anyWorn(device)
   readonly property bool ambientAdjustable: ready && device.noiseMode === "AmbientSound" && device.ambientMax > 0
+  readonly property bool showConnect: appState === "connecting" && !starting
+  // A Connect request is out and hasn't had time to land yet.
+  readonly property bool connectTrying: connectAttempt.running
+  // Start was pressed but the app never showed up on the bus.
+  property bool startFailed: false
+
+  function clearError() {
+    errorKind = ""
+    errorDetail = ""
+  }
 
   onBudsConnectedChanged: {
     if (budsConnected) {
@@ -86,18 +103,37 @@ Panel {
     } else {
       appState = "unknown"
       device = null
-      actionError = ""
+      clearError()
       pendingWrites = ({})
+      startingGrace.stop()
+      startFailed = false
+      if (opened) close()
+    }
+  }
+
+  onAppStateChanged: {
+    if (appState !== "ready") clearError()
+    if (appState !== "stopped") startFailed = false
+    // Each stretch of "connecting" gets its own automatic attempt.
+    if (appState !== "connecting") {
       connectNudged = false
       connectNudge.stop()
-      if (opened) close()
+      connectAttempt.stop()
     }
   }
 
   onOpenedChanged: {
     if (!opened) return
+    // A keybinding can ask to open the panel while the buds are away; there's
+    // nothing to show, so it stays shut like the hidden icon.
+    // Deferred: closing inside this handler re-enters the `opened` binding.
+    if (!budsConnected) {
+      Qt.callLater(root.close)
+      return
+    }
     cursorActive = false
     cursorRow = ""
+    clearError()
     refresh()
   }
 
@@ -109,6 +145,43 @@ Panel {
     case "NoiseReduction": return strings.t("mode.anc")
     default: return ""
     }
+  }
+
+  // The hero's one-line status, which the hero capitalises.
+  function heroMeta() {
+    if (ready) {
+      switch (device.noiseMode) {
+      case "Off": return strings.t("meta.off")
+      case "AmbientSound": return strings.t("meta.ambient")
+      case "Adaptive": return strings.t("meta.adaptive")
+      case "NoiseReduction": return strings.t("meta.anc")
+      default: return strings.t("meta.connected")
+      }
+    }
+    if (appState === "stopped") return strings.t("meta.stopped")
+    if (starting) return strings.t("meta.starting")
+    // The app has given up and nothing else is trying.
+    if (connectNudged && !connectTrying) return strings.t("meta.notConnected")
+    return strings.t("meta.connecting")
+  }
+
+  function barTooltip() {
+    var parts = [displayName]
+    if (ready) {
+      var mode = modeLabel(device.noiseMode)
+      if (mode !== "") parts.push(mode)
+      parts.push(strings.t("tooltip.left").arg(percent(device.batteryLeft)))
+      parts.push(strings.t("tooltip.right").arg(percent(device.batteryRight)))
+      if (device.batteryCase >= 0) parts.push(strings.t("tooltip.case").arg(percent(device.batteryCase)))
+    } else {
+      parts.push(heroMeta())
+    }
+    return parts.join(" · ")
+  }
+
+  function wearText(wearState) {
+    var key = Model.wearKey(wearState)
+    return key !== "" ? strings.t(key) : ""
   }
 
   function percent(level) {
@@ -144,7 +217,8 @@ Panel {
     var args = next[kinds[0]]
     delete next[kinds[0]]
     pendingWrites = next
-    writeProc.command = ["busctl", "--user", "call", Model.SERVICE, Model.DEVICE_PATH, Model.DEVICE_IFACE].concat(args)
+    writeProc.kind = kinds[0]
+    writeProc.command =["busctl", "--user", "call", Model.SERVICE, Model.DEVICE_PATH, Model.DEVICE_IFACE].concat(args)
     writeProc.running = true
   }
 
@@ -162,15 +236,18 @@ Panel {
 
   function setAmbient(level) {
     if (!ambientAdjustable || !canControlNoise) return
-    var v =Math.max(0, Math.min(device.ambientMax, Math.round(level)))
+    var v = Math.max(0, Math.min(device.ambientMax, Math.round(level)))
     if (v === device.ambientVolume) return
     withDevice({ ambientVolume: v })
     queueWrite("ambient", ["SetAmbientSoundVolume", "i", String(v)])
   }
 
   function openApp() {
+    // No window to bring up yet while the app boots.
+    if (starting) return
     if (appState === "stopped") {
       Quickshell.execDetached([appCommand])
+      beginStarting()
     } else {
       Quickshell.execDetached(["busctl", "--user", "call", Model.SERVICE, Model.APP_PATH, Model.APP_IFACE, "Activate"])
     }
@@ -179,7 +256,43 @@ Panel {
 
   function startApp() {
     Quickshell.execDetached([appCommand, "/StartMinimized"])
+    beginStarting()
+    // The Start button goes away; don't let a repeated Enter hit what replaces it.
+    cursorActive = false
+  }
+
+  // The app was just launched: wait for it on the bus instead of reporting it stopped.
+  function beginStarting() {
+    startFailed = false
+    startingGrace.restart()
     appState = "connecting"
+  }
+
+  // Ask the app to connect (it ignores this while an attempt is running). A
+  // manual press stands in for the automatic one.
+  function connectNow() {
+    connectNudge.stop()
+    connectNudged = true
+    connectAttempt.restart()
+    Quickshell.execDetached(["busctl", "--user", "call", Model.SERVICE, Model.APP_PATH, Model.APP_IFACE,
+      "ExecuteAction", "s", "Connect"])
+  }
+
+  // Stopped as soon as the app shows up on the bus; firing means it never did.
+  Timer {
+    id: startingGrace
+    interval: 15000
+    onTriggered: {
+      if (root.appState !== "connecting") return
+      root.appState = "stopped"
+      root.startFailed = true
+    }
+  }
+
+  // How long a Connect request gets before the panel says it didn't work.
+  Timer {
+    id: connectAttempt
+    interval: 15000
   }
 
   Process {
@@ -201,10 +314,16 @@ Panel {
       if (parsed) {
         root.device = parsed
         root.appState = "ready"
+        startingGrace.stop()
       } else {
         root.device = null
-        root.appState = exitCode === 0 ? "connecting" : Model.failureState(readErr.text)
-        if (root.appState === "connecting" && !root.connectNudged && !connectNudge.running) connectNudge.start()
+        var next = exitCode === 0 ? "connecting" : Model.failureState(readErr.text)
+        if (next === "connecting") startingGrace.stop()
+        // A just-started app isn't on the bus for a few seconds; don't flash "not running".
+        else if (next === "stopped" && root.starting) next = "connecting"
+        root.appState = next
+        // Not while the app boots: its own startup attempt gets the full wait once it's up.
+        if (next === "connecting" && !root.starting && !root.connectNudged && !connectNudge.running) connectNudge.start()
       }
     }
   }
@@ -220,27 +339,32 @@ Panel {
     interval: 15000
     onTriggered: {
       if (!root.budsConnected || root.appState !== "connecting") return
-      root.connectNudged = true
-      Quickshell.execDetached(["busctl", "--user", "call", Model.SERVICE, Model.APP_PATH, Model.APP_IFACE,
-        "ExecuteAction", "s", "Connect"])
+      root.connectNow()
     }
   }
 
   Process {
     id: writeProc
+    property string kind: ""
     stderr: StdioCollector { id: writeErr; waitForEnd: true }
     onExited: function(exitCode) {
-      root.actionError = exitCode === 0 ? "" : Model.cleanText(String(writeErr.text || "").replace(/^Call failed:\s*/, ""), 200)
+      if (exitCode === 0) {
+        root.clearError()
+      } else {
+        root.errorKind = kind
+        root.errorDetail = Model.cleanText(String(writeErr.text || "").replace(/^Call failed:\s*/, ""), 100)
+      }
       root.drainWrites()
     }
   }
 
-  // Fast while the panel is open, so touches on the buds show up; slow
+  // Fast while the panel is open, so touches on the buds show up, and while
+  // waiting on a start or a connect, whose timeouts need fresh reads; slow
   // otherwise, for the bar tooltip's battery levels.
   Timer {
     running: root.budsConnected
     repeat: true
-    interval: root.opened ? 2000 : 30000
+    interval: root.opened || root.starting || root.connectTrying ? 2000 : 30000
     onTriggered: root.refresh()
   }
 
@@ -250,15 +374,25 @@ Panel {
   property bool cursorActive: false
   property string cursorRow: ""
 
+  // Only rows that do something: disabled controls are skipped.
   readonly property var cursorRows: {
     if (appState === "stopped") return ["start"]
+    // Nothing to do while the app boots.
+    if (starting) return []
     var rows = []
-    if (ready && supportedModes.length > 0) rows.push("noise")
-    if (ambientAdjustable) rows.push("ambient")
+    if (showConnect && !connectTrying) rows.push("connect")
+    if (canControlNoise && supportedModes.length > 0) rows.push("noise")
+    if (canControlNoise && ambientAdjustable) rows.push("ambient")
     rows.push("open")
     return rows
   }
-  onCursorRowsChanged: if (cursorRows.indexOf(cursorRow) < 0) cursorRow = cursorRows[0]
+  // When the row under the cursor goes away, hide the cursor rather than move
+  // it onto a control a repeated key would then trigger.
+  onCursorRowsChanged: {
+    if (cursorRows.indexOf(cursorRow) >= 0) return
+    cursorActive = false
+    cursorRow = ""
+  }
 
   function setCursor(key) {
     cursorActive = true
@@ -266,6 +400,7 @@ Panel {
   }
 
   function moveCursor(dy) {
+    if (cursorRows.length === 0) return
     var i = cursorRows.indexOf(cursorRow)
     cursorRow = cursorRows[Math.max(0, Math.min(cursorRows.length - 1, (i < 0 ? 0 : i + dy)))]
   }
@@ -280,6 +415,7 @@ Panel {
     case "noise": setNoiseMode(Model.cycleMode(supportedModes, device.noiseMode)); break
     case "open": openApp(); break
     case "start": startApp(); break
+    case "connect": connectNow(); break
     }
   }
 
@@ -288,13 +424,9 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: "\u{F184F}"
-    active: root.ready && root.lowestBud >= 0 && root.lowestBud <= root.lowBattery
-    tooltipText: !root.ready
-      ? root.displayName
-      : strings.t("tooltip").arg(root.displayName)
-          .arg(root.percent(root.device.batteryLeft))
-          .arg(root.percent(root.device.batteryRight))
-          .arg(root.percent(root.device.batteryCase))
+    active: root.lowBatteryNow
+    dimmed: root.appState === "stopped"
+    tooltipText: root.barTooltip()
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.openApp()
       else root.toggle()
@@ -311,10 +443,12 @@ Panel {
     elide: Text.ElideRight
   }
 
+  // One battery reading. An unknown level is dim, so it doesn't read as data;
+  // the caption under it says where the bud is, or why there's no reading.
   component BatteryStat: Column {
     property string label: ""
     property int level: -1
-    property string wear: ""
+    property string caption: ""
     spacing: Style.space(1)
 
     Txt {
@@ -328,15 +462,16 @@ Panel {
       width: parent.width
       horizontalAlignment: Text.AlignHCenter
       text: root.percent(parent.level)
-      color: parent.level >= 0 && parent.level <= root.lowBattery ? root.urgent : root.foreground
+      color: parent.level < 0 ? root.dim
+        : parent.level <= root.lowBattery ? root.urgent : root.foreground
       font.pixelSize: Style.font.subtitle
       font.bold: true
     }
+    // Always laid out, so the three columns end on the same line.
     Txt {
       width: parent.width
-      visible: parent.wear !== ""
       horizontalAlignment: Text.AlignHCenter
-      text: parent.wear
+      text: parent.caption !== "" ? parent.caption : " "
       color: root.dim
       font.pixelSize: Style.font.caption
     }
@@ -357,25 +492,34 @@ Panel {
     anchorItem: button
     owner: root
     bar: root.bar
-    open: root.opened
+    // Never drawn without buds, even for the moment before the close lands.
+    open: root.opened && root.budsConnected
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(340))
+    contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
       implicitHeight: column.implicitHeight
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
-        if (!root.cursorActive) { root.setCursor(root.cursorRows[0]); return }
+        if (!root.cursorActive) {
+          if (root.cursorRows.length > 0) root.setCursor(root.cursorRows[0])
+          return
+        }
         if (dy !== 0) root.moveCursor(dy)
         else if (dx !== 0) root.adjustCursor(dx)
       }
-      onActivateRequested: if (root.cursorActive) root.activateCursor()
+      onActivateRequested: {
+        // When the app isn't running, Start is the only thing to do: Enter does it
+        // without a cursor first. Nowhere else, so a repeated Enter can't misfire.
+        if (!root.cursorActive && root.appState === "stopped") root.setCursor("start")
+        if (root.cursorActive) root.activateCursor()
+      }
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh()
-        else if (t === "o" || t === "O") root.openApp()
+        else if ((t === "o" || t === "O") && !root.starting) root.openApp()
         else if (t >= "1" && t <= "9") {
           var mode = root.supportedModes[Number(t) - 1]
           if (mode) root.setNoiseMode(mode)
@@ -390,17 +534,14 @@ Panel {
         PanelHero {
           width: parent.width
           title: root.displayName
-          meta: root.ready
-            ? root.modeLabel(root.device.noiseMode)
-            : root.appState === "stopped" ? strings.t("state.stopped")
-            : strings.t("state.connecting")
+          meta: root.heroMeta()
           foreground: root.foreground
           fontFamily: root.fontFamily
           iconComponent: Component {
             Text {
               textFormat: Text.PlainText
               text: "\u{F184F}"
-              color: root.foreground
+              color: root.lowBatteryNow ? root.urgent : root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.display
             }
@@ -422,6 +563,16 @@ Panel {
             font.pixelSize: Style.font.bodySmall
           }
 
+          Txt {
+            visible: root.startFailed
+            width: parent.width
+            wrapMode: Text.WordWrap
+            elide: Text.ElideNone
+            text: strings.t("state.startFailed")
+            color: root.urgent
+            font.pixelSize: Style.font.caption
+          }
+
           Button {
             width: parent.width
             text: strings.t("action.start")
@@ -436,6 +587,41 @@ Panel {
           }
         }
 
+        // ---- Running, but not connected to the buds (yet)
+        Column {
+          visible: root.appState === "connecting"
+          width: parent.width
+          spacing: Style.space(8)
+
+          Txt {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            elide: Text.ElideNone
+            text: root.starting ? strings.t("state.startingHint")
+              : root.connectTrying ? strings.t("state.tryingHint")
+              : root.connectNudged ? strings.t("state.stuckHint")
+              : strings.t("state.connectingHint")
+            color: root.dim
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Button {
+            visible: root.showConnect
+            enabled: !root.connectTrying
+            opacity: enabled ? 1 : 0.45
+            width: parent.width
+            text: root.connectTrying ? strings.t("action.connecting") : strings.t("action.connect")
+            bordered: true
+            hasCursor: root.cursorActive && root.cursorRow === "connect"
+            foreground: root.foreground
+            background: root.background
+            accent: root.accent
+            fontFamily: root.fontFamily
+            onClicked: root.connectNow()
+            onHovered: function(h) { if (h) root.setCursor("connect") }
+          }
+        }
+
         // ---- Battery
         Row {
           visible: root.ready
@@ -446,18 +632,19 @@ Panel {
             width: parent.cellWidth
             label: strings.t("battery.left")
             level: root.ready ? root.device.batteryLeft : -1
-            wear: root.ready ? strings.t(Model.wearKey(root.device.wearLeft)) : ""
+            caption: root.ready ? root.wearText(root.device.wearLeft) : ""
           }
           BatteryStat {
             width: parent.cellWidth
             label: strings.t("battery.right")
             level: root.ready ? root.device.batteryRight : -1
-            wear: root.ready ? strings.t(Model.wearKey(root.device.wearRight)) : ""
+            caption: root.ready ? root.wearText(root.device.wearRight) : ""
           }
           BatteryStat {
-            width: parent.cellWidth
+            width: parent.width - parent.cellWidth * 2
             label: strings.t("battery.case")
             level: root.ready ? root.device.batteryCase : -1
+            caption: root.ready && root.device.batteryCase < 0 ? strings.t("battery.caseUnknown") : ""
           }
         }
 
@@ -492,7 +679,7 @@ Panel {
                   ? modeRow.width - (modeRow.chipWidth + modeRow.spacing) * index
                   : modeRow.chipWidth
                 text: root.modeLabel(modelData)
-                tooltipText: strings.t("mode.shortcut").arg(Commons.I18n.formatNumber(index + 1))
+                tooltipText: strings.t("mode.shortcut").arg(String(index + 1))
                 selected: root.ready && root.device.noiseMode === modelData
                 hasCursor: root.cursorActive && root.cursorRow === "noise" && selected
                 bordered: true
@@ -506,17 +693,6 @@ Panel {
                 onHovered: function(h) { if (h) root.setCursor("noise") }
               }
             }
-          }
-
-          Txt {
-            visible: root.ready && !root.canControlNoise
-            x: root.rowInset
-            width: parent.width - root.rowInset * 2
-            wrapMode: Text.WordWrap
-            elide: Text.ElideNone
-            text: strings.t("noise.wearHint")
-            color: root.dim
-            font.pixelSize: Style.font.caption
           }
 
           // Ambient level, only while ambient sound is on.
@@ -536,8 +712,9 @@ Panel {
             Txt {
               id: ambientLabel
               anchors.left: parent.left
-              anchors.leftMargin: root.rowInset
+              anchors.leftMargin: Style.spacing.controlPaddingX
               anchors.verticalCenter: parent.verticalCenter
+              width: Math.min(implicitWidth, ambientRow.width * 0.4)
               text: strings.t("ambient.level")
             }
 
@@ -553,43 +730,67 @@ Panel {
               maximum: root.ambientAdjustable ? root.device.ambientMax : 1
               step: 1
               integer: true
+              tickCount: root.ambientAdjustable ? root.device.ambientMax + 1 : 0
               value: root.ambientAdjustable ? root.device.ambientVolume : 0
               onReleased: function(v) { root.setAmbient(v) }
             }
 
+            // Shown 1-based: the lowest level still lets sound in, so "0" would read as off.
             Txt {
               id: ambientValue
               anchors.right: parent.right
-              anchors.rightMargin: root.rowInset
+              anchors.rightMargin: Style.spacing.controlPaddingX
               anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(36)
+              horizontalAlignment: Text.AlignRight
               text: root.ambientAdjustable
-                ? strings.t("ambient.value").arg(Commons.I18n.formatNumber(Math.round(ambientSlider.liveValue)))
-                    .arg(Commons.I18n.formatNumber(root.device.ambientMax))
+                ? strings.t("ambient.value").arg(Commons.I18n.formatNumber(Math.round(ambientSlider.liveValue) + 1))
+                    .arg(Commons.I18n.formatNumber(root.device.ambientMax + 1))
                 : ""
               color: root.dim
               font.pixelSize: Style.font.caption
               font.bold: true
             }
           }
+
+          // Below every control it explains, so the dimmed group reads as one.
+          Txt {
+            visible: root.ready && !root.canControlNoise
+            x: root.rowInset
+            width: parent.width - root.rowInset * 2
+            wrapMode: Text.WordWrap
+            elide: Text.ElideNone
+            text: strings.t("noise.wearHint")
+            color: root.dim
+            font.pixelSize: Style.font.caption
+          }
         }
 
         Txt {
-          visible: root.actionError !== ""
+          visible: root.ready && root.errorKind !== ""
           width: parent.width
           wrapMode: Text.WordWrap
           elide: Text.ElideNone
-          text: root.actionError
+          text: {
+            var key = root.errorKind === "ambient" ? "error.ambient" : "error.noise"
+            return root.errorDetail !== ""
+              ? strings.t(key + "Detail").arg(root.errorDetail)
+              : strings.t(key)
+          }
           color: root.urgent
           font.pixelSize: Style.font.caption
         }
 
-        PanelSeparator { visible: root.appState !== "stopped"; foreground: root.foreground }
+        PanelSeparator { visible: root.appState !== "stopped" && !root.starting; foreground: root.foreground }
 
+        // A quiet way out to everything else, lighter than the controls above it.
+        // Hidden while the app boots, when there's no window to bring up yet.
         Button {
-          visible: root.appState !== "stopped"
+          visible: root.appState !== "stopped" && !root.starting
           width: parent.width
           text: strings.t("action.open")
-          bordered: true
+          tooltipText: strings.t("action.openShortcut")
+          fontSize: Style.font.bodySmall
           hasCursor: root.cursorActive && root.cursorRow === "open"
           foreground: root.foreground
           background: root.background

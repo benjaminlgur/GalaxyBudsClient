@@ -128,7 +128,7 @@ function wearKey(wearState) {
   case "Case":
   case "ClosedCase": return "wear.inCase"
   case "Charging": return "wear.charging"
-  default: return "wear.unknown"
+  default: return ""
   }
 }
 
