@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "benjaminlgur.galaxybuds",
+  "name": "Galaxy Buds",
+  "version": "0.1.0",
+  "author": "benjaminlgur",
+  "license": "GPL-3.0",
+  "description": "Battery and noise control for Samsung Galaxy Buds, through GalaxyBudsClient. Appears in the bar only while your buds are connected.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Galaxy Buds",
+    "description": "Galaxy Buds battery and noise control; appears in the bar whenever your buds are connected.",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
