@@ -191,7 +191,9 @@ public sealed partial class BluetoothImpl : ReactiveObject, IDisposable
     
     private async void OnEventReceived(Event e, object? arg)
     {
-        if (e == Event.Connect && !IsConnected)
+        // A Connect request (e.g. over D-Bus) while an attempt is still running would start a
+        // second one, whose profile unregister/register can break the first.
+        if (e == Event.Connect && !IsConnected && Volatile.Read(ref _connectsInProgress) == 0)
         {
             await ConnectAsync();
         }
@@ -256,6 +258,8 @@ public sealed partial class BluetoothImpl : ReactiveObject, IDisposable
         }
     }
 
+    private int _connectsInProgress;
+
     public async Task<bool> ConnectAsync(Device? device = null, bool alternative = false)
     {
         if (alternative != AlternativeModeEnabled)
@@ -286,8 +290,16 @@ public sealed partial class BluetoothImpl : ReactiveObject, IDisposable
             }
             DeviceName = await GetDeviceNameAsync();
             device.Name = DeviceName;
-                        
-            await _backend.ConnectAsync(device.MacAddress,  uuid, _connectCancelSource.Token);
+
+            Interlocked.Increment(ref _connectsInProgress);
+            try
+            {
+                await _backend.ConnectAsync(device.MacAddress,  uuid, _connectCancelSource.Token);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _connectsInProgress);
+            }
             return true;
         }
         catch (BluetoothException ex)
